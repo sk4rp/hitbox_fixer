@@ -18,7 +18,7 @@ extern studiohdr_t* g_pstudiohdr;
 extern float(*g_pRotationMatrix)[3][4];
 extern float(*g_pBoneTransform)[128][3][4];
 extern void CS_StudioProcessParams(int player, player_anim_params_s& params);
-void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player_anim_params_s& prev_params, entity_state_s* state);
+void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& params, player_anim_params_s& prev_params, entity_state_s* state);
 sv_blending_interface_s** orig_ppinterface;
 sv_blending_interface_s orig_interface;
 // Resource counts
@@ -38,6 +38,7 @@ struct player_anim_params_hist_s
 };
 uint32_t ServerFrameId;
 player_anim_params_hist_s player_params_history[MAX_CLIENTS+1]{};
+uint32_t player_params_seq[MAX_CLIENTS + 1][MULTIPLAYER_BACKUP][MAX_CLIENTS]{};
 player_anim_params_s player_params[MAX_CLIENTS]{};
 
 subhook_t Server_GetBlendingInterfaceHook{};
@@ -61,7 +62,20 @@ void (PutInServer)(edict_t* pEntity)
 		RETURN_META(MRES_IGNORED);
 	}
 	auto host_id = ENTINDEX(pEntity);
+	if (host_id < 1 || host_id > MAX_CLIENTS)
+	{
+		RETURN_META(MRES_IGNORED);
+	}
 	memset(&player_params_history[host_id], 0, sizeof(player_params_history[host_id]));
+	memset(&player_params_seq[host_id], 0, sizeof(player_params_seq[host_id]));
+	for (int h = 0; h <= MAX_CLIENTS; h++)
+	{
+		for (int s = 0; s < MULTIPLAYER_BACKUP; s++)
+		{
+			memset(&player_params_history[h].hist[s][host_id - 1], 0, sizeof(player_anim_params_s));
+			player_params_seq[h][s][host_id - 1] = 0;
+		}
+	}
 	RETURN_META(MRES_IGNORED);
 }
 
@@ -133,10 +147,10 @@ void (StartFramePost)()
 		state.controller[1] = cl->edict->v.controller[1];
 		state.controller[2] = cl->edict->v.controller[2];
 		state.controller[3] = cl->edict->v.controller[3];
-		state.blending[0] = cl->edict->v.blending[1];
+		state.blending[0] = cl->edict->v.blending[0];
 		state.blending[1] = cl->edict->v.blending[1];
 		state.controller[3] = cl->edict->v.controller[3];
-		ProcessAnimParams(id-1, 0,
+		ProcessAnimParams(id-1, 0, ServerFrameId,
 			player_params_history[0].hist[SV_UPDATE_MASK & (ServerFrameId)][id-1],
 			player_params_history[0].hist[SV_UPDATE_MASK & (ServerFrameId - 1)][id-1],
 			&state);
@@ -626,24 +640,30 @@ void StudioProcessGait(player_anim_params_s& params)
 qboolean CL_FindInterpolationUpdates(int host, int target, int sequence, float targettime, player_anim_params_s** ph0, player_anim_params_s** ph1)
 {
 	qboolean	extrapolate = true;
-	int	i, i0, i1, imod;
+	int	i, i0, i1;
 	float	at;
+	uint32_t	useq = (uint32_t)sequence;
 
-	i0 = (sequence) & SV_UPDATE_MASK;
-	i1 = (sequence - 1) & SV_UPDATE_MASK;
-	imod = i0;
+	i0 = (useq - 1) & SV_UPDATE_MASK;
+	i1 = i0;
 
 	for (i = 1; i < SV_UPDATE_BACKUP - 1; i++)
 	{
-		at = player_params_history[host].hist[(imod - i) & SV_UPDATE_MASK][target].animtime;
+		uint32_t s = useq - i;
+		int idx = s & SV_UPDATE_MASK;
+
+		if (player_params_seq[host][idx][target] != s)
+			break;
+
+		at = player_params_history[host].hist[idx][target].animtime;
 
 		if (at == 0.0)
 			break;
 
 		if (at < targettime)
 		{
-			i0 = ((imod - i) + 1) & SV_UPDATE_MASK;
-			i1 = (imod - i) & SV_UPDATE_MASK;
+			i1 = idx;
+			i0 = (i == 1) ? idx : ((s + 1) & SV_UPDATE_MASK);
 			extrapolate = false;
 			break;
 		}
@@ -783,12 +803,17 @@ float BitTime8(float f2)
 	return (float)(twVal / 100.0);
 }
 
-void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player_anim_params_s& prev_params, entity_state_s* state)
+void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& params, player_anim_params_s& prev_params, entity_state_s* state)
 {
 	int i;
 	if (state)
 	{
-		params = prev_params;
+		bool fresh = player_params_seq[host_id][(seq - 1) & SV_UPDATE_MASK][id] != seq - 1 || prev_params.playerId != state->number;
+		if (fresh)
+			params = player_anim_params_s{};
+		else
+			params = prev_params;
+		player_params_seq[host_id][seq & SV_UPDATE_MASK][id] = seq;
 		params.playerId = state->number;
 		params.sequence = state->sequence;
 		params.gaitsequence = state->gaitsequence;
@@ -812,7 +837,7 @@ void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player
 		params.blending[1] = state->blending[1];
 		params.m_clTime = gpGlobals->time;
 
-		params.m_clOldTime = prev_params.m_clTime;
+		params.m_clOldTime = fresh ? params.m_clTime : prev_params.m_clTime;
 
 		float t = gpGlobals->time;
 		if (host_id)
@@ -823,14 +848,32 @@ void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player
 		else
 		{
 			params.final_angles = state->angles;
-			params.final_origin = state->angles;
+			params.final_origin = state->origin;
 		}
 		CL_PureOrigin(host_id, id, t, params.final_origin, params.final_angles);
-		params.m_prevgaitorigin = prev_params.final_origin;
 
-		params.prevangles = prev_params.final_angles;
-		params.prevframe = prev_params.f;
-		params.prevsequence = prev_params.sequence;
+		if (fresh)
+		{
+			params.m_prevgaitorigin = params.final_origin;
+			params.gaityaw = params.final_angles.y;
+			params.prevangles = params.final_angles;
+			params.prevframe = params.frame;
+			params.prevsequence = params.sequence < 0 ? 0 : params.sequence;
+			for (i = 0; i < 4; i++)
+				params.prevcontroller[i] = params.controller[i];
+			for (i = 0; i < 2; i++)
+			{
+				params.prevblending[i] = params.blending[i];
+				params.prevseqblending[i] = params.blending[i];
+			}
+		}
+		else
+		{
+			params.m_prevgaitorigin = prev_params.final_origin;
+			params.prevangles = prev_params.final_angles;
+			params.prevframe = prev_params.f;
+			params.prevsequence = prev_params.sequence;
+		}
 
 		if (params.sequence < 0)
 			params.sequence = 0;
@@ -847,16 +890,17 @@ void ProcessAnimParams(int id, int host_id, player_anim_params_s& params, player
 		}
 
 
-		// copy controllers
-		for (i = 0; i < 4; i++)
+		if (!fresh)
 		{
-			if (params.controller[i] != prev_params.controller[i])
-				params.prevcontroller[i] = prev_params.controller[i];
-		}
+			for (i = 0; i < 4; i++)
+			{
+				if (params.controller[i] != prev_params.controller[i])
+					params.prevcontroller[i] = prev_params.controller[i];
+			}
 
-		// copy blends
-		for (i = 0; i < 2; i++)
-			params.prevblending[i] = prev_params.blending[i];
+			for (i = 0; i < 2; i++)
+				params.prevblending[i] = prev_params.blending[i];
+		}
 
 
 	}
@@ -930,12 +974,16 @@ int	(AddToFullPackPost)(struct entity_state_s* state, int e, edict_t* ent, edict
 	int i;
 	auto host_id = ENTINDEX(host);
 	auto _host_client = api->GetClient(host_id-1);
-	if (!player || ent == host)
+	if (!player || ent == host || !META_RESULT_ORIG_RET(int))
 	{
 		RETURN_META_VALUE(MRES_IGNORED, 0);
 	}
 	auto id = ENTINDEX(ent) - 1;
-	ProcessAnimParams(id, host_id,
+	if (host_id < 1 || host_id > MAX_CLIENTS || id < 0 || id >= MAX_CLIENTS)
+	{
+		RETURN_META_VALUE(MRES_IGNORED, 0);
+	}
+	ProcessAnimParams(id, host_id, _host_client->netchan.outgoing_sequence,
 		player_params_history[host_id].hist[SV_UPDATE_MASK & (_host_client->netchan.outgoing_sequence)][id],
 		player_params_history[host_id].hist[SV_UPDATE_MASK & (_host_client->netchan.outgoing_sequence - 1)][id],
 		state);
