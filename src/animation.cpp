@@ -703,19 +703,19 @@ real_t StudioEstimateFrame(float frame, mstudioseqdesc_t* pseqdesc)
 }
 
 
-float StudioEstimateFrame(mstudioseqdesc_t* pseqdesc)
+float StudioEstimateFrame(mstudioseqdesc_t* pseqdesc, const player_anim_params_s& pp)
 {
 	double dfdt, f;
 
 	if (1)
 	{
-		if (player_params[player].m_clTime < player_params[player].animtime)
+		if (pp.m_clTime < pp.animtime)
 		{
 			dfdt = 0;
 		}
 		else
 		{
-			dfdt = (player_params[player].m_clTime - player_params[player].animtime) * player_params[player].framerate * pseqdesc->fps;
+			dfdt = (pp.m_clTime - pp.animtime) * pp.framerate * pseqdesc->fps;
 		}
 	}
 	else
@@ -729,7 +729,7 @@ float StudioEstimateFrame(mstudioseqdesc_t* pseqdesc)
 	}
 	else
 	{
-		f = (player_params[player].frame * (pseqdesc->numframes - 1)) / 256.0;
+		f = (pp.frame * (pseqdesc->numframes - 1)) / 256.0;
 	}
 
 	f += dfdt;
@@ -1085,7 +1085,7 @@ void CS_StudioProcessParams(int player, player_anim_params_s& params)
 		params.m_nPlayerGaitSequences = params.gaitsequence;
 	}
 
-	params.f = StudioEstimateFrame(pseqdesc);
+	params.f = StudioEstimateFrame(pseqdesc, params);
 
 	if (params.gaitsequence == ANIM_WALK_SEQUENCE)
 	{
@@ -1459,4 +1459,4 @@ void EXT_FUNC CS_StudioSetupBones(model_t* pModel, float frame, int sequence, co
 		else
 			ConcatTransforms((*g_pBoneTransform)[pbones[j].parent], bonematrix, (*g_pBoneTransform)[j]);
 	}
-}
+}

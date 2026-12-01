@@ -756,7 +756,7 @@ float CL_PureOrigin(int host, int target, float t, vec3_t& outorigin, vec3_t& ou
 			frac = 1.0f;
 		//frac = (t - t1) / (t0 - t1);
 		VectorMA(ph1->origin, frac, delta, pos);
-		InterpolateAngles(ph0->angles, ph1->angles, angles, frac);
+		InterpolateAngles(ph1->angles, ph0->angles, angles, frac);
 
 		VectorCopy(pos, outorigin);
 		VectorCopy(angles, outangles);
@@ -871,22 +871,18 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 		{
 			params.m_prevgaitorigin = prev_params.final_origin;
 			params.prevangles = prev_params.final_angles;
-			params.prevframe = prev_params.f;
-			params.prevsequence = prev_params.sequence;
 		}
 
 		if (params.sequence < 0)
 			params.sequence = 0;
 
-		// sequence has changed, hold the previous sequence info
-		if (params.sequence != params.prevsequence)
+		if (!fresh && params.sequence != prev_params.sequence)
 		{
 			params.sequencetime = params.animtime + 0.01f;
-
-			// save current blends to right lerping from last sequence
 			for (int i = 0; i < 2; i++)
 				params.prevseqblending[i] = prev_params.blending[i];
-			params.prevsequence = prev_params.sequence; // save old sequence	
+			params.prevsequence = prev_params.sequence;
+			params.prevframe = prev_params.f;
 		}
 
 
