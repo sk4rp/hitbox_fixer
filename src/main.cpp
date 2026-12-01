@@ -39,6 +39,7 @@ struct player_anim_params_hist_s
 uint32_t ServerFrameId;
 player_anim_params_hist_s player_params_history[MAX_CLIENTS+1]{};
 uint32_t player_params_seq[MAX_CLIENTS + 1][MULTIPLAYER_BACKUP][MAX_CLIENTS]{};
+player_anim_params_s player_gait_keep[MAX_CLIENTS + 1][MAX_CLIENTS]{};
 player_anim_params_s player_params[MAX_CLIENTS]{};
 
 subhook_t Server_GetBlendingInterfaceHook{};
@@ -68,8 +69,10 @@ void (PutInServer)(edict_t* pEntity)
 	}
 	memset(&player_params_history[host_id], 0, sizeof(player_params_history[host_id]));
 	memset(&player_params_seq[host_id], 0, sizeof(player_params_seq[host_id]));
+	memset(&player_gait_keep[host_id], 0, sizeof(player_gait_keep[host_id]));
 	for (int h = 0; h <= MAX_CLIENTS; h++)
 	{
+		memset(&player_gait_keep[h][host_id - 1], 0, sizeof(player_anim_params_s));
 		for (int s = 0; s < MULTIPLAYER_BACKUP; s++)
 		{
 			memset(&player_params_history[h].hist[s][host_id - 1], 0, sizeof(player_anim_params_s));
@@ -854,8 +857,28 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 
 		if (fresh)
 		{
-			params.m_prevgaitorigin = params.final_origin;
-			params.gaityaw = params.final_angles.y;
+			const auto& keep = player_gait_keep[host_id][id];
+			if (keep.playerId == state->number)
+			{
+				params.m_prevgaitorigin = keep.m_prevgaitorigin;
+				params.gaityaw = keep.gaityaw;
+				params.gaitframe = keep.gaitframe;
+				params.m_flYawModifier = keep.m_flYawModifier;
+				params.m_nPlayerGaitSequences = keep.m_nPlayerGaitSequences;
+				float step = 0.01f;
+				if (host_id)
+				{
+					auto shooter = api->GetClient(host_id - 1);
+					if (shooter && shooter->lastcmd.msec)
+						step = shooter->lastcmd.msec * 0.001f;
+				}
+				params.m_clOldTime = params.m_clTime - step;
+			}
+			else
+			{
+				params.m_prevgaitorigin = params.final_origin;
+				params.gaityaw = params.final_angles.y;
+			}
 			params.prevangles = params.final_angles;
 			params.prevframe = params.frame;
 			params.prevsequence = params.sequence < 0 ? 0 : params.sequence;
@@ -943,7 +966,8 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 			params.prevcontroller[3] = params.controller[3];
 		}
 	}
-	
+	if (state)
+		player_gait_keep[host_id][id] = params;
 }
 
 void PlayerPostThinkPost(edict_t* pEntity)
