@@ -40,6 +40,19 @@ uint32_t ServerFrameId;
 player_anim_params_hist_s player_params_history[MAX_CLIENTS+1]{};
 uint32_t player_params_seq[MAX_CLIENTS + 1][MULTIPLAYER_BACKUP][MAX_CLIENTS]{};
 player_anim_params_s player_gait_keep[MAX_CLIENTS + 1][MAX_CLIENTS]{};
+float g_gait_frame = 0.0f;
+float g_attack_at[MAX_CLIENTS + 1]{};
+constexpr float BOX_GROW_XY = 16.0f;
+constexpr float BOX_GROW_Z = 8.0f;
+constexpr float ATTACK_HOLD = 0.5f;
+struct grown_boxes_s
+{
+	int count;
+	edict_t* ent[MAX_CLIENTS];
+	Vector mins[MAX_CLIENTS];
+	Vector maxs[MAX_CLIENTS];
+};
+grown_boxes_s g_grown{};
 player_anim_params_s player_params[MAX_CLIENTS]{};
 
 subhook_t Server_GetBlendingInterfaceHook{};
@@ -70,6 +83,7 @@ void (PutInServer)(edict_t* pEntity)
 	memset(&player_params_history[host_id], 0, sizeof(player_params_history[host_id]));
 	memset(&player_params_seq[host_id], 0, sizeof(player_params_seq[host_id]));
 	memset(&player_gait_keep[host_id], 0, sizeof(player_gait_keep[host_id]));
+	g_attack_at[host_id] = 0.0f;
 	for (int h = 0; h <= MAX_CLIENTS; h++)
 	{
 		memset(&player_gait_keep[h][host_id - 1], 0, sizeof(player_anim_params_s));
@@ -80,6 +94,58 @@ void (PutInServer)(edict_t* pEntity)
 		}
 	}
 	RETURN_META(MRES_IGNORED);
+}
+
+void RestoreBoxes()
+{
+	for (int i = 0; i < g_grown.count; i++)
+	{
+		edict_t* e = g_grown.ent[i];
+		if (!e || e->free)
+			continue;
+		SET_ORIGIN(e, e->v.origin);
+	}
+	g_grown.count = 0;
+}
+
+void GrowBoxes(edict_t* shooter, int host_id)
+{
+	RestoreBoxes();
+	if (!phf_hitbox_fix->value || host_id < 1 || host_id > MAX_CLIENTS || shooter->v.deadflag != DEAD_NO)
+		return;
+	float now = gpGlobals->time;
+	if (shooter->v.button & (IN_ATTACK | IN_ATTACK2))
+		g_attack_at[host_id] = now;
+	else if (g_attack_at[host_id] == 0.0f || now - g_attack_at[host_id] > ATTACK_HOLD)
+		return;
+	if (now < g_attack_at[host_id])
+		g_attack_at[host_id] = now;
+	int maxclients = api->GetMaxClients();
+	for (int id = 1; id <= maxclients && id <= MAX_CLIENTS; id++)
+	{
+		if (id == host_id)
+			continue;
+		auto cl = api->GetClient(id - 1);
+		if (!cl || !cl->active || !cl->edict)
+			continue;
+		edict_t* e = cl->edict;
+		if (e->free || e->v.deadflag != DEAD_NO || e->v.solid != SOLID_SLIDEBOX)
+			continue;
+		int n = g_grown.count;
+		g_grown.ent[n] = e;
+		g_grown.mins[n] = e->v.mins;
+		g_grown.maxs[n] = e->v.maxs;
+		g_grown.count = n + 1;
+		e->v.mins.x -= BOX_GROW_XY;
+		e->v.mins.y -= BOX_GROW_XY;
+		e->v.mins.z -= BOX_GROW_Z;
+		e->v.maxs.x += BOX_GROW_XY;
+		e->v.maxs.y += BOX_GROW_XY;
+		e->v.maxs.z += BOX_GROW_Z;
+		SET_ORIGIN(e, e->v.origin);
+		e->v.mins = g_grown.mins[n];
+		e->v.maxs = g_grown.maxs[n];
+	}
 }
 
 void UTIL_ServerPrint(const char* fmt, ...)
@@ -166,6 +232,7 @@ void (StartFramePost)()
 void (PlayerPreThinkPre)(edict_t* pEntity)
 {
 	auto host_id = ENTINDEX(pEntity);
+	GrowBoxes(pEntity, host_id);
 	auto _host_client = api->GetClient(host_id-1);
 	client_t* cl;
 	float cl_interptime = 0.f;
@@ -294,38 +361,53 @@ void StudioEstimateGait(player_anim_params_s& params)
 	}
 	if (!est_velocity.x && !est_velocity.y)
 	{
-		float flYawDiff = flYaw - (int)(flYaw / 360) * 360;
+		int steps = 1;
+		float sdt = dt;
+		if (g_gait_frame > 0.0f && dt > g_gait_frame)
+		{
+			steps = (int)(dt / g_gait_frame + 0.5f);
+			if (steps < 1)
+				steps = 1;
+			else if (steps > 256)
+				steps = 256;
+			sdt = dt / steps;
+		}
+		for (int s = 0; s < steps; s++)
+		{
+			flYaw = params.final_angles.y - params.gaityaw;
+			float flYawDiff = flYaw - (int)(flYaw / 360) * 360;
 
-		if (flYawDiff > 180)
-			flYawDiff -= 360;
+			if (flYawDiff > 180)
+				flYawDiff -= 360;
 
-		if (flYawDiff < -180)
-			flYawDiff += 360;
+			if (flYawDiff < -180)
+				flYawDiff += 360;
 
-		flYaw = fmod(flYaw, 360.0);
+			flYaw = fmod(flYaw, 360.0);
 
-		if (flYaw < -180)
-			flYaw += 360;
+			if (flYaw < -180)
+				flYaw += 360;
 
-		else if (flYaw > 180)
-			flYaw -= 360;
+			else if (flYaw > 180)
+				flYaw -= 360;
 
-		if (flYaw > -5.0 && flYaw < 5.0)
-			params.m_flYawModifier = 0.05;
+			if (flYaw > -5.0 && flYaw < 5.0)
+				params.m_flYawModifier = 0.05;
 
-		if (flYaw < -90.0 || flYaw > 90.0)
-			params.m_flYawModifier = 3.5;
+			if (flYaw < -90.0 || flYaw > 90.0)
+				params.m_flYawModifier = 3.5;
 
-		if (dt < 0.25)
-			flYawDiff *= dt * params.m_flYawModifier;
-		else
-			flYawDiff *= dt;
+			if (sdt < 0.25)
+				flYawDiff *= sdt * params.m_flYawModifier;
+			else
+				flYawDiff *= sdt;
 
-		if (abs(flYawDiff) < 0.1)
-			flYawDiff = 0;
+			if (g_gait_frame > 0.0f ? (int)flYawDiff == 0 : fabs(flYawDiff) < 0.1)
+				flYawDiff = 0;
 
-		params.gaityaw += flYawDiff;
-		params.gaityaw = params.gaityaw - (int)(params.gaityaw / 360) * 360;
+			params.gaityaw += flYawDiff;
+			params.gaityaw = params.gaityaw - (int)(params.gaityaw / 360) * 360;
+		}
 		params.m_flGaitMovement = 0;
 	}
 	else
@@ -841,6 +923,13 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 		params.m_clTime = gpGlobals->time;
 
 		params.m_clOldTime = fresh ? params.m_clTime : prev_params.m_clTime;
+		g_gait_frame = 0.0f;
+		if (host_id)
+		{
+			auto shooter = api->GetClient(host_id - 1);
+			if (shooter && shooter->lastcmd.msec)
+				g_gait_frame = shooter->lastcmd.msec * 0.001f;
+		}
 
 		float t = gpGlobals->time;
 		if (host_id)
@@ -865,14 +954,7 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 				params.gaitframe = keep.gaitframe;
 				params.m_flYawModifier = keep.m_flYawModifier;
 				params.m_nPlayerGaitSequences = keep.m_nPlayerGaitSequences;
-				float step = 0.01f;
-				if (host_id)
-				{
-					auto shooter = api->GetClient(host_id - 1);
-					if (shooter && shooter->lastcmd.msec)
-						step = shooter->lastcmd.msec * 0.001f;
-				}
-				params.m_clOldTime = params.m_clTime - step;
+				params.m_clOldTime = params.m_clTime - (g_gait_frame > 0.0f ? g_gait_frame : 0.01f);
 			}
 			else
 			{
@@ -972,6 +1054,7 @@ void ProcessAnimParams(int id, int host_id, uint32_t seq, player_anim_params_s& 
 
 void PlayerPostThinkPost(edict_t* pEntity)
 {
+	RestoreBoxes();
 	nofind = 0;	
 
 	auto maxclients = api->GetMaxClients();
